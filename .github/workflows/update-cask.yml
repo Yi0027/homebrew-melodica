@@ -2,42 +2,62 @@ name: Update Homebrew Cask
 
 on:
   workflow_dispatch:
+    inputs:
+      force:
+        description: "Force re-hashing even if version matches"
+        type: boolean
+        required: false
+        default: false
   schedule:
-    - cron: '0 */6 * * *'
+    - cron: "0 */5 * * *"
+
+permissions:
+  contents: write
 
 jobs:
   update-cask:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout tap repository
         uses: actions/checkout@v4
-
-      - name: Set up Homebrew
-        uses: Homebrew/actions/setup-homebrew@main
 
       - name: Update cask version and SHA256
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: Yi0027/Melodica
           CASK_PATH: Casks/melodica.rb
+          FORCE: ${{ inputs.force || 'false' }}
         run: |
           set -euo pipefail
 
           echo "Fetching latest release from $REPO..."
-          RELEASE_JSON=$(curl -sSL -H "Authorization: token $GITHUB_TOKEN" \
+          RELEASE_JSON=$(curl -fsSL \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/$REPO/releases")
 
-          # Первый не-draft релиз
-          LATEST_TAG=$(echo "$RELEASE_JSON" | jq -r '.[] | select(.draft == false) | .tag_name' | head -n1)
+          # Prefer the latest non-draft, non-prerelease tag; fallback to first non-draft.
+          LATEST_TAG=$(echo "$RELEASE_JSON" | jq -r '[.[] | select(.draft == false and .prerelease == false)] | .[0].tag_name // empty')
+          if [ -z "$LATEST_TAG" ]; then
+            LATEST_TAG=$(echo "$RELEASE_JSON" | jq -r '[.[] | select(.draft == false)] | .[0].tag_name // empty')
+          fi
+
           if [ -z "$LATEST_TAG" ] || [ "$LATEST_TAG" = "null" ]; then
             echo "No valid release found"
             exit 1
           fi
 
           VERSION="${LATEST_TAG#v}"
-          echo "Latest version: $VERSION"
+          echo "Latest release tag: $LATEST_TAG (version: $VERSION)"
 
-          # Имена файлов согласно скрипту export_releases.sh
+          CURRENT_VERSION=$(grep -m1 '^[[:space:]]*version ' "$CASK_PATH" | sed -E 's/.*"([^"]+)".*/\1/' || true)
+          echo "Current cask version: ${CURRENT_VERSION:-unknown}"
+
+          if [ "$CURRENT_VERSION" = "$VERSION" ] && [ "$FORCE" != "true" ]; then
+            echo "Already up to date ($VERSION)"
+            exit 0
+          fi
+
           ARM_ASSET="Melodica-${VERSION}-AppleSilicon-arm64.dmg"
           INTEL_ASSET="Melodica-${VERSION}-Intel-x86_64.dmg"
 
@@ -46,13 +66,15 @@ jobs:
 
           echo "Downloading $ARM_ASSET..."
           curl -fsSL "$ARM_URL" -o /tmp/arm.dmg
-          SHA256_ARM=$(shasum -a 256 /tmp/arm.dmg | awk '{print $1}')
+          SHA256_ARM=$(sha256sum /tmp/arm.dmg | awk '{print $1}')
           echo "ARM SHA256: $SHA256_ARM"
 
           echo "Downloading $INTEL_ASSET..."
           curl -fsSL "$INTEL_URL" -o /tmp/intel.dmg
-          SHA256_INTEL=$(shasum -a 256 /tmp/intel.dmg | awk '{print $1}')
+          SHA256_INTEL=$(sha256sum /tmp/intel.dmg | awk '{print $1}')
           echo "Intel SHA256: $SHA256_INTEL"
+
+          rm -f /tmp/arm.dmg /tmp/intel.dmg
 
           echo "Rewriting cask file: $CASK_PATH"
           cat <<EOF > "$CASK_PATH"
@@ -70,27 +92,22 @@ jobs:
 
             livecheck do
               url :url
-              strategy :github_releases do |json, regex|
-                json.map do |release|
-                  next if release["draft"]
-                  next if release["prerelease"] && !version.to_s.include?("-pre")
-                  match = release["tag_name"]&.match(regex)
-                  next unless match
-                  match[1]
-                end
-              end
+              strategy :github_latest
             end
 
             app "Melodica.app"
 
-            postflight_steps do
-              run "/usr/bin/xattr", args: ["-cr", "{{appdir}}/Melodica.app"], must_succeed: false
+            postflight do
+              system_command "/usr/bin/xattr",
+                             args: ["-cr", "#{appdir}/Melodica.app"],
+                             must_succeed: false
             end
           end
           EOF
 
-          # Убираем пробелы от отступа в EOF
-          sed -i '' -E 's/^[ ]{10}//' "$CASK_PATH"
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c "$CASK_PATH"
+          fi
 
           echo "Updated cask content:"
           cat "$CASK_PATH"

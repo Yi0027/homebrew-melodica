@@ -12,20 +12,14 @@ cask "melodica" do
 
   livecheck do
     url :url
-    strategy :github_releases do |json, regex|
-      json.map do |release|
-        next if release["draft"]
-        next if release["prerelease"] && !version.to_s.include?("-pre")
-        match = release["tag_name"]&.match(regex)
-        next unless match
-        match[1]
-      end
-    end
+    strategy :github_latest
   end
 
   app "Melodica.app"
 
-  postflight_steps do
-    run "/usr/bin/xattr", args: ["-cr", "{{appdir}}/Melodica.app"], must_succeed: false
+  postflight do
+    system_command "/usr/bin/xattr",
+                   args: ["-cr", "#{appdir}/Melodica.app"],
+                   must_succeed: false
   end
 end
